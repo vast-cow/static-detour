@@ -9,4 +9,4 @@ build/static-detour --input app --target-va 0x1234 \
   --hook-object hook.o --hook-symbol my_hook --output app.patched
 ```
 
-Use the function's link-time virtual address, including for PIE. See [hook and target requirements](docs/usage.md).
+Use the function's link-time virtual address, including for PIE. See [hook and target requirements](docs/usage.md) and [verification](docs/verification.md).

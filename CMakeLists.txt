@@ -16,3 +16,16 @@ target_compile_options(static-detour PRIVATE -Wall -Wextra -Wconversion -Wshadow
 target_link_libraries(static-detour PRIVATE "${GUM_ROOT}/libfrida-gum.a"
   "${LIEF_ROOT}/lib/libLIEF.a" Threads::Threads ${CMAKE_DL_LIBS} rt resolv m)
 install(TARGETS static-detour RUNTIME DESTINATION bin)
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(Python3 3.9 COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME native-fixtures
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify.py"
+              "$<TARGET_FILE:static-detour>" "${CMAKE_CURRENT_BINARY_DIR}/test-native")
+    add_test(NAME aarch64-static-fixtures
+      COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/arm-static.py"
+              "$<TARGET_FILE:static-detour>" "${CMAKE_CURRENT_BINARY_DIR}/test-aarch64-static")
+  endif()
+endif()

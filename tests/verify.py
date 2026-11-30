@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Build, inspect, and run the native fixtures."""
+
+import argparse
+import os
+import platform
+import re
+import shlex
+import struct
+import subprocess
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def run(*args, **kwargs):
+    process = subprocess.run(args, text=True, capture_output=True, **kwargs)
+    if process.returncode:
+        raise RuntimeError(f"{shlex.join(map(str, args))} exited {process.returncode}\n{process.stderr}")
+    return process.stdout
+
+
+def inspect(original, output):
+    def load_lines(path):
+        return [line.split() for line in run("readelf", "-Wl", path).splitlines()
+                if line.strip().startswith("LOAD ")]
+
+    def needed(path):
+        return re.findall(r"Shared library: \[(.*?)\]", run("readelf", "-Wd", path))
+
+    old = load_lines(original)
+    new = load_lines(output)
+    assert new[:len(old)] == old, (old, new)
+    assert ["".join(row[6:-1]) for row in new[len(old):]] == ["RE", "RW"], new
+    assert needed(output) == needed(original)
+    assert not any("frida" in name.lower() for name in needed(output))
+
+
+def patch(cli, original, va, hook, output):
+    return [cli, "--input", original, "--target-va", hex(va), "--hook-object", hook,
+            "--hook-symbol", "my_hook", "--output", output]
+
+
+def reject(command, reason, output):
+    marker = b"existing output\n"
+    output.write_bytes(marker)
+    original = Path(command[2])
+    old = original.read_bytes()
+    process = subprocess.run(command, text=True, capture_output=True)
+    assert process.returncode == 1 and re.search(reason, process.stderr), process.stderr
+    assert output.read_bytes() == marker
+    assert original.read_bytes() == old
+
+
+def stretch_last_load(original, output, displacement):
+    data = bytearray(original.read_bytes())
+    phoff = struct.unpack_from("<Q", data, 32)[0]
+    size, count = struct.unpack_from("<HH", data, 54)
+    loads = [offset for offset in range(phoff, phoff + count * size, size)
+             if struct.unpack_from("<I", data, offset)[0] == 1]
+    memsz = loads[-1] + 40
+    struct.pack_into("<Q", data, memsz, struct.unpack_from("<Q", data, memsz)[0] + displacement)
+    output.write_bytes(data)
+    output.chmod(0o700)
+
+
+def native(cli, work):
+    architecture = platform.machine()
+    assert architecture in ("x86_64", "aarch64")
+    arm = architecture == "aarch64"
+    asm = HERE / ("arm.S" if arm else "x86.S")
+    cc = shlex.split(os.environ.get("CC", "cc"))
+    cxx = shlex.split(os.environ.get("CXX", "c++"))
+    flags = ["-O2", "-fPIC", "-ffunction-sections", "-fdata-sections",
+             "-fno-stack-protector", "-fno-exceptions"]
+    hooks = []
+    for language, compiler in [("c", cc), ("c++", cxx)]:
+        hook = work / f"hook-{language}.o"
+        run(*compiler, *flags, "-x", language, "-c", HERE / "hook.c", "-o", hook)
+        hooks.append(hook)
+
+    invalid = {}
+    for case in ("UNRESOLVED", "ABSOLUTE", "TLS", "INITIALIZER", "OVERFLOW"):
+        invalid[case] = work / f"{case}.o"
+        run(*cc, *flags, "-D" + case, "-c", HERE / "invalid.c", "-o", invalid[case])
+    exception = work / "exception.o"
+    source = work / "exception.cpp"
+    source.write_text('extern "C" int my_hook(int x) { throw x; }\n')
+    run(*cxx, "-fPIC", "-c", source, "-o", exception)
+
+    common = [("target_rip", [4]), ("target_branch", [4]), ("target_cond", [4, 0, -3])]
+    cases = common + ([("target_adrp", [4]), ("target_literal", [4]),
+                       ("target_tbz", [4, 3])] if arm else
+                      [("target_call", [4]), ("target_loop", [4, 1, -2])])
+
+    def original_result(target, value):
+        if target == "target_cond" and value == 0:
+            return 29 if not arm else 29 + value
+        if target == "target_loop" and value != 1:
+            return 39 + value
+        if target == "target_tbz" and value % 2 == 0:
+            return 39 + value
+        return 19 + value
+
+    inspected = executed = 0
+    bases = set()
+    for pie in (False, True):
+        kind = "pie" if pie else "exec"
+        original = work / kind
+        run(*cc, "-O2", *("-fPIE", "-pie") if pie else ("-fno-pie", "-no-pie"),
+            HERE / "driver.c", asm, "-o", original)
+        symbols = {name: int(va, 16) for va, name in
+                   re.findall(r"^([0-9a-f]+) T (\w+)$", run("nm", original), re.M)}
+        for target, values in cases:
+            for value in values:
+                answer, effects, actual = run(original, target, str(value)).split()
+                assert (int(answer), int(effects)) == (original_result(target, value), 1)
+                assert pie or int(actual, 16) == symbols[target]
+            for hook in hooks:
+                output = work / f"{kind}-{target}-{hook.stem}"
+                run(*patch(cli, original, symbols[target], hook, output))
+                inspect(original, output)
+                inspected += 1
+                this_build_bases = set()
+                for _ in range(3 if pie else 1):
+                    for value in values:
+                        answer, effects, actual = run(output, target, str(value)).split()
+                        expected = original_result(target, value + 3) + (200 if value < 0 else 100) + 1
+                        assert (int(answer), int(effects)) == (expected, 1), (target, value, answer, expected)
+                        base = int(actual, 16) - symbols[target]
+                        assert base % 4096 == 0 and (pie or base == 0)
+                        this_build_bases.add(base)
+                        executed += 1
+                assert not pie or len(this_build_bases) > 1, this_build_bases
+                bases.update(this_build_bases if pie else ())
+
+        output = work / "preserve-existing"
+        target = symbols["target_rip"]
+        if not pie:
+            absolute = work / "exec-absolute-pointer"
+            run(*patch(cli, original, target, invalid["ABSOLUTE"], absolute))
+            inspect(original, absolute)
+            inspected += 1
+            answer, effects, _ = run(absolute, "target_rip", "4").split()
+            assert (int(answer), int(effects)) == (23, 1)
+            executed += 1
+        for case, reason in [
+            ("UNRESOLVED", r"R_\w+.*unexpected_external.*unresolved"),
+            ("TLS", "TLS"), ("INITIALIZER", "dynamic initialization"),
+            ("OVERFLOW", "out of range"),
+        ] + ([("ABSOLUTE", r"R_\w+.*detour_original.*absolute")] if pie else []):
+            reject(patch(cli, original, target, invalid[case], output), reason, output)
+        reject(patch(cli, original, target, exception, output), "exception", output)
+        reject(patch(cli, original, symbols["target_unwind"], hooks[0], output), "unwind FDE", output)
+        if not arm:
+            reject(patch(cli, original, symbols["target_middle"], hooks[0], output),
+                   "middle of an instruction", output)
+        corrupt = work / "truncated"
+        corrupt.write_bytes(original.read_bytes()[:96])
+        corrupt.chmod(0o700)
+        reject(patch(cli, corrupt, target, hooks[0], output), "ELF range outside", output)
+        far = work / "far-load"
+        stretch_last_load(original, far, 0x08100000 if arm else 0x80010000)
+        reject(patch(cli, far, symbols["target_branch"], hooks[0], output),
+               "direct branch out of range", output)
+
+        before = original.read_bytes()
+        process = subprocess.run(patch(cli, original, target, hooks[0], original),
+                                 text=True, capture_output=True)
+        assert process.returncode == 1 and "must be separate" in process.stderr
+        assert original.read_bytes() == before
+        alias = work / ("alias-" + kind)
+        if alias.exists():
+            alias.unlink()
+        os.link(original, alias)
+        process = subprocess.run(patch(cli, original, target, hooks[0], alias),
+                                 text=True, capture_output=True)
+        assert process.returncode == 1 and alias.samefile(original)
+
+    print(f"{architecture} static inspection passed for {inspected} patched ELFs")
+    print(f"{architecture} execution passed for {executed} patched invocations "
+          f"with {len(bases)} distinct PIE load bases")
+    print(f"{architecture} rejection and output-preservation checks passed")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("cli", type=Path)
+    parser.add_argument("work", type=Path)
+    args = parser.parse_args()
+    args.work.mkdir(parents=True, exist_ok=True)
+    native(args.cli.resolve(), args.work.resolve())
+
+
+if __name__ == "__main__":
+    main()
