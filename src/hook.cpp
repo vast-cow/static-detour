@@ -38,7 +38,7 @@ void store_integer(Mutable bytes, std::uint64_t offset, unsigned bits, Wide valu
 }
 
 void x86_relocation(Mutable bytes, std::uint64_t offset, std::uint32_t type,
-                    Wide absolute, Wide delta, bool pie) {
+                    Wide absolute, Wide delta, std::int64_t addend, bool pie) {
     switch (type) {
     case R_X86_64_PC32:
     case R_X86_64_PLT32: store_integer(bytes, offset, 32, delta, true); return;
@@ -52,9 +52,21 @@ void x86_relocation(Mutable bytes, std::uint64_t offset, std::uint32_t type,
                       type == R_X86_64_32S);
         return;
     case R_X86_64_REX_GOTPCRELX:
+        if (addend != -4)
+            fail("GOT load addend cannot be relaxed");
         // A 64-bit RIP-relative MOV from a GOT slot can become a same-size LEA.
         if (offset >= 3 && (bytes[offset - 3] & 0xf8) == 0x48 &&
             bytes[offset - 2] == 0x8b && (bytes[offset - 1] & 0xc7) == 0x05) {
+            // A preceding segment or address-size override can change the load
+            // address. Treat ambiguous legacy prefix bytes conservatively.
+            for (auto prefix = offset - 3; prefix > 0;) {
+                const auto byte = bytes[--prefix];
+                if (byte == 0x64 || byte == 0x65 || byte == 0x67)
+                    fail("GOT load prefix cannot be relaxed");
+                if (byte != 0x26 && byte != 0x2e && byte != 0x36 && byte != 0x3e &&
+                    byte != 0x66 && byte != 0xf0 && byte != 0xf2 && byte != 0xf3)
+                    break;
+            }
             bytes[offset - 2] = 0x8d;
             store_integer(bytes, offset, 32, delta, true);
             return;
@@ -268,7 +280,7 @@ Image link_hook(const Elf& input, const Elf& object, const std::string& entry) {
                 if (input.arm())
                     arm_relocation(destination, rel.r_offset, type, absolute, delta, place, input.pie());
                 else
-                    x86_relocation(destination, rel.r_offset, type, absolute, delta, input.pie());
+                    x86_relocation(destination, rel.r_offset, type, absolute, delta, rel.r_addend, input.pie());
             } catch (const std::runtime_error& error) {
                 const auto label = !name.empty() ? name :
                     symbol.st_shndx < object.sections.size() ? object.name(symbol.st_shndx) : "<unnamed>";

@@ -83,6 +83,11 @@ def native(cli, work):
     for case in ("UNRESOLVED", "ABSOLUTE", "TLS", "INITIALIZER", "OVERFLOW"):
         invalid[case] = work / f"{case}.o"
         run(*cc, *flags, "-D" + case, "-c", HERE / "invalid.c", "-o", invalid[case])
+    if not arm:
+        got_addend = work / "got-addend.o"
+        got_prefix = work / "got-prefix.o"
+        run(*cc, "-c", HERE / "x86-got.S", "-o", got_addend)
+        run(*cc, "-DSEGMENT_OVERRIDE", "-c", HERE / "x86-got.S", "-o", got_prefix)
     exception = work / "exception.o"
     source = work / "exception.cpp"
     source.write_text('extern "C" int my_hook(int x) { throw x; }\n')
@@ -153,6 +158,10 @@ def native(cli, work):
         reject(patch(cli, original, target, exception, output), "exception", output)
         reject(patch(cli, original, symbols["target_unwind"], hooks[0], output), "unwind FDE", output)
         if not arm:
+            reject(patch(cli, original, target, got_addend, output),
+                   r"R_X86_64_REX_GOTPCRELX.*detour_original.*addend cannot be relaxed", output)
+            reject(patch(cli, original, target, got_prefix, output),
+                   r"R_X86_64_REX_GOTPCRELX.*detour_original.*prefix cannot be relaxed", output)
             reject(patch(cli, original, symbols["target_middle"], hooks[0], output),
                    "middle of an instruction", output)
         corrupt = work / "truncated"
