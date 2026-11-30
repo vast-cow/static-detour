@@ -231,6 +231,16 @@ void Elf::check_runtime_relocations(std::uint64_t start, std::uint64_t end) cons
     }
 }
 
+static Wide load_base(const Elf64_Phdr& first) {
+    return Wide{first.p_vaddr} - first.p_offset;
+}
+
+static std::uint64_t elf_value(Wide value) {
+    if (value < 0 || value > UINT64_MAX)
+        fail("ELF address or size overflow");
+    return static_cast<std::uint64_t>(value);
+}
+
 static std::size_t phdr_count(const Elf& elf, bool writable) {
     const bool has_phdr = std::ranges::any_of(elf.programs, [](const auto& p) {
         return p.p_type == PT_PHDR;
@@ -245,13 +255,23 @@ Placement plan(const Elf& input, std::uint64_t code_size, bool writable,
         boundary = std::max(boundary, load.p_align);
     if (boundary > (1U << 21))
         fail("load or hook section alignment exceeds 2 MiB");
-    const auto last = input.loads.back();
-    const auto rx = align(add(last.p_vaddr, last.p_memsz), boundary);
     const auto table = phdr_count(input, writable) * sizeof(Elf64_Phdr);
     // Linux limits this table to the target's minimum page alignment.
     if (table > 4096)
         fail("new program header table exceeds the portable Linux 4 KiB loader limit");
-    return {rx, align(add(rx, code_size), boundary), boundary, table};
+    // Linux 5.14 can derive AT_PHDR from the first PT_LOAD and e_phoff.
+    const auto base = load_base(input.loads.front());
+    if (base % boundary != 0)
+        fail("first PT_LOAD base is incompatible with detour load alignment");
+    const auto& last = input.loads.back();
+    const auto memory_end = add(last.p_vaddr, last.p_memsz);
+    const auto file_end_va = base + input.bytes.size();
+    const auto rx_va = align(elf_value(std::max(Wide{memory_end}, file_end_va)), boundary);
+    const auto rx_offset = elf_value(Wide{rx_va} - base);
+    const auto rx_end = add(rx_va, code_size);
+    const auto rw_va = writable ? align(rx_end, boundary) : 0;
+    const auto rw_offset = writable ? elf_value(Wide{rw_va} - base) : 0;
+    return {rx_offset, rx_va, rw_offset, rw_va, boundary, table};
 }
 
 static Elf64_Phdr descriptor(std::uint32_t type, std::uint32_t flags, std::uint64_t offset,
@@ -260,8 +280,8 @@ static Elf64_Phdr descriptor(std::uint32_t type, std::uint32_t flags, std::uint6
 }
 
 void append_loads(Bytes& output, const Elf& input, const Placement& placement, View rx, View rw) {
-    const auto rx_offset = align(output.size(), placement.alignment);
-    const auto rw_offset = align(add(rx_offset, rx.size()), placement.alignment);
+    const auto rx_offset = placement.rx_offset;
+    const auto rw_offset = placement.rw_offset;
     std::vector<Elf64_Phdr> programs;
     programs.push_back(descriptor(PT_PHDR, PF_R, rx_offset, placement.rx_va,
                                   placement.table_size, alignof(Elf64_Phdr)));
@@ -277,6 +297,8 @@ void append_loads(Bytes& output, const Elf& input, const Placement& placement, V
     if (programs.size() * sizeof(Elf64_Phdr) != placement.table_size || rx.size() < placement.table_size)
         fail("inconsistent detour program header layout");
 
+    if (!rw.empty())
+        add(placement.rw_va, rw.size());
     output.resize(rw.empty() ? add(rx_offset, rx.size()) : add(rw_offset, rw.size()));
     std::ranges::copy(rx, output.begin() + static_cast<std::ptrdiff_t>(rx_offset));
     if (!rw.empty())
@@ -298,18 +320,25 @@ void verify_loads(const Elf& original, const Elf& patched, const Placement& plac
             fail("output changed an original PT_LOAD");
     }
     const auto& program_table = patched.programs.front();
-    if (program_table.p_type != PT_PHDR || program_table.p_offset != patched.header.e_phoff ||
-        program_table.p_vaddr != placement.rx_va || program_table.p_filesz != placement.table_size)
+    const auto phoff = patched.header.e_phoff;
+    const auto table_size = patched.header.e_phnum * std::uint64_t{patched.header.e_phentsize};
+    const auto table_va = elf_value(load_base(patched.loads.front()) + phoff);
+    if (phoff != placement.rx_offset || table_size != placement.table_size ||
+        program_table.p_type != PT_PHDR || program_table.p_offset != phoff ||
+        program_table.p_vaddr != table_va || program_table.p_filesz != table_size ||
+        program_table.p_memsz != table_size)
         fail("output PT_PHDR verification failed");
     const auto& executable = patched.mapping(placement.rx_va, rx.size(), PF_X);
     if (executable.p_vaddr != placement.rx_va || executable.p_flags != (PF_R | PF_X) ||
-        executable.p_offset != patched.header.e_phoff ||
+        executable.p_offset != phoff || executable.p_vaddr != table_va ||
+        !contains(executable.p_vaddr, executable.p_filesz, table_va, table_size) ||
         !std::ranges::equal(patched.at(placement.rx_va + placement.table_size,
                                       rx.size() - placement.table_size), rx.subspan(placement.table_size)))
         fail("output RX segment verification failed");
     if (!rw.empty()) {
         const auto& writable = patched.mapping(placement.rw_va, rw.size(), PF_W);
         if (writable.p_vaddr != placement.rw_va || writable.p_flags != (PF_R | PF_W) ||
+            writable.p_offset != placement.rw_offset ||
             !std::ranges::equal(patched.at(placement.rw_va, rw.size()), rw))
             fail("output RW segment verification failed");
     }

@@ -74,7 +74,9 @@ private:
 };
 
 struct Placement {
+    std::uint64_t rx_offset;
     std::uint64_t rx_va;
+    std::uint64_t rw_offset;
     std::uint64_t rw_va;
     std::uint64_t alignment;
     std::size_t table_size;

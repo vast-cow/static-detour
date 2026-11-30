@@ -20,18 +20,35 @@ def run(*args, **kwargs):
     return process.stdout
 
 
-def inspect(original, output):
-    def load_lines(path):
-        return [line.split() for line in run("readelf", "-Wl", path).splitlines()
-                if line.strip().startswith("LOAD ")]
+def program_headers(path, kind):
+    return [line.split() for line in run("readelf", "-Wl", path).splitlines()
+            if line.split()[:1] == [kind]]
 
+
+def inspect(original, output):
     def needed(path):
         return re.findall(r"Shared library: \[(.*?)\]", run("readelf", "-Wd", path))
 
-    old = load_lines(original)
-    new = load_lines(output)
+    old = program_headers(original, "LOAD")
+    new = program_headers(output, "LOAD")
     assert new[:len(old)] == old, (old, new)
     assert ["".join(row[6:-1]) for row in new[len(old):]] == ["RE", "RW"], new
+    first_offset, first_va = (int(field, 16) for field in old[0][1:3])
+    base = first_va - first_offset
+    load_end = max(int(row[2], 16) + int(row[5], 16) for row in old)
+    rx_offset, rx_va, _, rx_size = (int(field, 16) for field in new[len(old)][1:5])
+    alignment = int(new[len(old)][-1], 16)
+    expected_va = (max(load_end, base + original.stat().st_size) + alignment - 1) & -alignment
+    assert rx_va == expected_va and rx_offset == expected_va - base, new
+
+    header = run("readelf", "-Wh", output)
+    phoff, phentsize, phnum = (int(re.search(rf"{field}:\s+(\d+)", header)[1]) for field in
+                              ("Start of program headers", "Size of program headers",
+                               "Number of program headers"))
+    phdr, = program_headers(output, "PHDR")
+    offset, va, _, filesz, memsz = (int(field, 16) for field in phdr[1:6])
+    assert offset == phoff == rx_offset and va == base + phoff == rx_va, phdr
+    assert filesz == memsz == phentsize * phnum <= rx_size, phdr
     assert needed(output) == needed(original)
     assert not any("frida" in name.lower() for name in needed(output))
 
@@ -181,6 +198,30 @@ def native(cli, work):
                 assert not pie or len(this_build_bases) > 1, this_build_bases
                 bases.update(this_build_bases if pie else ())
 
+        bss = work / f"{kind}-large-bss"
+        run(*cc, "-O2", "-DLARGE_BSS", *("-fPIE", "-pie") if pie else ("-fno-pie", "-no-pie"),
+            HERE / "driver.c", asm, "-o", bss)
+        trailing = work / f"{kind}-trailing-data"
+        trailer = b"non-loadable trailing data\n" * 10000
+        trailing.write_bytes(original.read_bytes() + trailer)
+        trailing.chmod(0o700)
+        for fixture in (bss, trailing):
+            loads = program_headers(fixture, "LOAD")
+            base = int(loads[0][2], 16) - int(loads[0][1], 16)
+            memory_end = max(int(row[2], 16) + int(row[5], 16) for row in loads)
+            assert (memory_end - base > fixture.stat().st_size) == (fixture == bss)
+            target, = re.findall(r"^([0-9a-f]+) T target_rip$", run("nm", fixture), re.M)
+            patched = fixture.with_suffix(".patched")
+            run(*patch(cli, fixture, int(target, 16), hooks[0], patched))
+            inspect(fixture, patched)
+            if fixture == trailing:
+                end = fixture.stat().st_size
+                assert patched.read_bytes()[end - len(trailer):end] == trailer
+            answer, effects, _ = run(patched, "target_rip", "4").split()
+            assert (int(answer), int(effects)) == (127, 1)
+            inspected += 1
+            executed += 1
+
         output = work / "preserve-existing"
         target = symbols["target_rip"]
         if not pie:
@@ -214,6 +255,12 @@ def native(cli, work):
         stretch_last_load(original, far, 0x08100000 if arm else 0x80010000)
         reject(patch(cli, far, symbols["target_branch"], hooks[0], output),
                "direct branch out of range", output)
+        overflow = work / "overflowing-placement"
+        last = program_headers(original, "LOAD")[-1]
+        last_end = int(last[2], 16) + int(last[5], 16)
+        stretch_last_load(original, overflow, (1 << 64) - 1 - last_end)
+        reject(patch(cli, overflow, target, hooks[0], output),
+               "ELF address or size overflow", output)
 
         before = original.read_bytes()
         process = subprocess.run(patch(cli, original, target, hooks[0], original),

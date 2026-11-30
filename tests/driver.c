@@ -19,9 +19,17 @@ int effects;
 const int fixture_data = 19;
 typedef int (*target_function)(int);
 
+#ifdef LARGE_BSS
+static volatile unsigned char bss[256 * 1024];
+#endif
+
 int main(int argc, char **argv) {
     if (argc != 3)
         return 2;
+#ifdef LARGE_BSS
+    if (bss[sizeof bss - 1] != 0)
+        return 3;
+#endif
     const struct { const char *name; target_function function; } targets[] = {
         {"target_rip", target_rip},
         {"target_branch", target_branch},
