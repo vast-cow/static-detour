@@ -391,15 +391,22 @@ std::optional<std::uint64_t> DynamicImports::State::copy_address(const Import& i
             original.versions[index] & version_mask;
         bool matches = version == VER_NDX_GLOBAL && import.symbol.version.empty() &&
             std::ranges::find(edits.dependencies, import.library.soname) != edits.dependencies.end();
+        bool different_version = false;
         for (const auto& need : needs) {
-            if (string_at(strings, need.header.vn_file) != import.library.soname)
-                continue;
             for (const auto& aux : need.versions) {
-                if ((aux.vna_other & version_mask) == version &&
-                    string_at(strings, aux.vna_name) == import.symbol.version)
+                if ((aux.vna_other & version_mask) != version)
+                    continue;
+                const auto version_name = string_at(strings, aux.vna_name);
+                if (version_name != import.symbol.version && !import.symbol.version.empty())
+                    different_version = true;
+                if (version_name == import.symbol.version &&
+                    string_at(strings, need.header.vn_file) == import.library.soname)
                     matches = true;
             }
         }
+        // Different named versions can have independent storage in the same process.
+        if (different_version)
+            continue;
         if (import.symbol.kind != ImportKind::data || !matches ||
             ELF64_ST_TYPE(symbol.st_info) != STT_OBJECT || copy.r_offset != symbol.st_value ||
             (symbol.st_size && import.symbol.size && symbol.st_size != import.symbol.size))

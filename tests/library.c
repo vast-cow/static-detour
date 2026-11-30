@@ -1,4 +1,10 @@
-int detour_fixture_data = 7;
+extern int detour_fixture_data;
+
+int fixture_data_v1 = 5;
+int fixture_data_v2 = 7;
+
+__asm__(".symver fixture_data_v1,detour_fixture_data@FIXTURE_1");
+__asm__(".symver fixture_data_v2,detour_fixture_data@@FIXTURE_2");
 
 int fixture_v1(int value) {
     return value + 2;

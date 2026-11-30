@@ -192,6 +192,9 @@ def verify_library_imports(cli, work, cc, flags, asm, arm):
             copy_source.write_text(
                 "#include <stdio.h>\n"
                 "extern int target_rip(int), detour_fixture_data;\n"
+                "#ifdef OLD_COPY\n"
+                '__asm__(".symver detour_fixture_data,detour_fixture_data@FIXTURE_1");\n'
+                "#endif\n"
                 "int effects; const int fixture_data = 19;\n"
                 "int main(void) {\n"
                 "    detour_fixture_data = 11;\n"
@@ -199,15 +202,20 @@ def verify_library_imports(cli, work, cc, flags, asm, arm):
                 '    printf("%d %d %d\\n", result, effects, detour_fixture_data);\n'
                 "}\n"
             )
-            copied = work / f"copy-{kind}"
-            run(*cc, "-O2", *mode, copy_source, asm, provider, "-Wl,-rpath,$ORIGIN", "-o", copied)
-            relocations = run("readelf", "-Wr", copied)
-            assert re.search(r"R_X86_64_COPY.*detour_fixture_data@FIXTURE_2", relocations)
-            assert run(copied).split() == ["23", "1", "11"]
-            output = copied.with_suffix(".patched")
-            run(*patch(cli, copied, target_va(copied), hook, output), "--link-library", provider)
-            inspect(copied, output)
-            assert run(output).split() == ["61", "1", "12"]
+            for old_copy in (False, True):
+                version = "FIXTURE_1" if old_copy else "FIXTURE_2"
+                copied = work / f"copy-{kind}-{version}"
+                define = ["-DOLD_COPY"] if old_copy else []
+                run(*cc, "-O2", *mode, *define, copy_source, asm, provider, "-Wl,-rpath,$ORIGIN",
+                    "-o", copied)
+                relocations = run("readelf", "-Wr", copied)
+                assert re.search(r"R_X86_64_COPY.*detour_fixture_data@" + version, relocations)
+                assert run(copied).split() == ["23", "1", "11"]
+                output = copied.with_suffix(".patched")
+                run(*patch(cli, copied, target_va(copied), hook, output), "--link-library", provider)
+                inspect(copied, output)
+                expected = ["53", "1", "11"] if old_copy else ["61", "1", "12"]
+                assert run(output).split() == expected
 
     print("Native PIE and ET_EXEC shared-library imports, versions, and rejection checks passed")
 
