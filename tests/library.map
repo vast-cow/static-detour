@@ -1,0 +1,5 @@
+FIXTURE_1 {};
+FIXTURE_2 {
+    global: detour_fixture_call; detour_fixture_data;
+    local: *;
+} FIXTURE_1;

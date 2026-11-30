@@ -1,6 +1,6 @@
 #pragma once
 
-#include "elf.hpp"
+#include "dynamic.hpp"
 
 namespace detour {
 
@@ -10,8 +10,10 @@ struct Image {
     std::uint64_t hook;
     Bytes rx;
     Bytes rw;
+    DynamicEdits dynamic;
 };
 
-Image link_hook(const Elf& input, const Elf& object, const std::string& entry);
+Image link_hook(const Elf& input, const Elf& object, const std::string& entry,
+                std::span<const Library> libraries);
 
 } // namespace detour

@@ -25,7 +25,7 @@ def program_headers(path, kind):
             if line.split()[:1] == [kind]]
 
 
-def inspect(original, output):
+def inspect(original, output, added=()):
     def needed(path):
         return re.findall(r"Shared library: \[(.*?)\]", run("readelf", "-Wd", path))
 
@@ -49,7 +49,7 @@ def inspect(original, output):
     offset, va, _, filesz, memsz = (int(field, 16) for field in phdr[1:6])
     assert offset == phoff == rx_offset and va == base + phoff == rx_va, phdr
     assert filesz == memsz == phentsize * phnum <= rx_size, phdr
-    assert needed(output) == needed(original)
+    assert needed(output) == needed(original) + list(added)
     assert not any("frida" in name.lower() for name in needed(output))
 
 
@@ -121,6 +121,95 @@ def stretch_last_load(original, output, displacement):
     struct.pack_into("<Q", data, memsz, struct.unpack_from("<Q", data, memsz)[0] + displacement)
     output.write_bytes(data)
     output.chmod(0o700)
+
+
+def verify_library_imports(cli, work, cc, flags, asm, arm):
+    source = HERE / "library.c"
+    versions = HERE / "library.map"
+    soname = "libdetour-fixture.so.1"
+    provider = work / soname
+    ambiguous = work / "libdetour-alternate.so.1"
+    for library in (provider, ambiguous):
+        run(*cc, "-O2", "-fPIC", "-shared", source, "-Wl,--version-script=" + str(versions),
+            "-Wl,-soname," + library.name, "-o", library)
+    unused = work / "libdetour-unused.so.1"
+    unused_source = work / "unused.c"
+    unused_source.write_text("int unused_fixture_export(void) { return 1; }\n")
+    run(*cc, "-fPIC", "-shared", unused_source, "-Wl,-soname," + unused.name, "-o", unused)
+
+    mismatch = work / "wrong-architecture.so"
+    data = bytearray(provider.read_bytes())
+    struct.pack_into("<H", data, 18, 62 if arm else 183)
+    mismatch.write_bytes(data)
+    hook = work / "library-hook.o"
+    run(*cc, *flags, "-c", HERE / "library-hook.c", "-o", hook)
+    type_mismatch = work / "library-type-mismatch.o"
+    bad_source = work / "library-type-mismatch.c"
+    bad_source.write_text("extern int detour_fixture_data(int);\n"
+                          "int my_hook(int x) { return detour_fixture_data(x); }\n")
+    run(*cc, *flags, "-c", bad_source, "-o", type_mismatch)
+
+    def target_va(path):
+        target, = re.findall(r"^([0-9a-f]+) T target_rip$", run("nm", path), re.M)
+        return int(target, 16)
+
+    for pie in (False, True):
+        kind = "pie" if pie else "exec"
+        original = work / f"imports-{kind}"
+        mode = ("-fPIE", "-pie") if pie else ("-fno-pie", "-no-pie")
+        hash_style = "-Wl,--hash-style=gnu" if pie else "-Wl,--hash-style=both"
+        run(*cc, "-O2", *mode, hash_style, HERE / "driver.c", asm,
+            "-Wl,-rpath,$ORIGIN", "-o", original)
+        assert "detour_fixture_" not in run("readelf", "--dyn-syms", "-W", original)
+        assert run(original, "target_rip", "4").split()[:2] == ["23", "1"]
+
+        output = original.with_suffix(".patched")
+        command = patch(cli, original, target_va(original), hook, output)
+        reject(command, r"unresolved external symbol.*--link-library", output)
+        reject([*command, "--link-library", mismatch], "library ABI differs", output)
+        reject([*command, "--link-library", provider, "--link-library", ambiguous],
+               "ambiguous providers", output)
+        bad = patch(cli, original, target_va(original), type_mismatch, output)
+        reject([*bad, "--link-library", provider], "external symbol ABI mismatch", output)
+        if not arm:
+            indirect_mismatch = work / "library-indirect-type-mismatch.o"
+            run(*cc, *flags, "-fno-plt", "-c", bad_source, "-o", indirect_mismatch)
+            bad = patch(cli, original, target_va(original), indirect_mismatch, output)
+            reject([*bad, "--link-library", provider], "external symbol ABI mismatch", output)
+        run(*command, "--link-library", unused, "--link-library", provider, "--link-library", provider)
+        inspect(original, output, [soname])
+        assert run(output, "target_rip", "4").split()[:2] == ["53", "1"]
+        symbols = run("readelf", "--dyn-syms", "-W", output)
+        for name in ("detour_fixture_call@FIXTURE_1", "detour_fixture_call@FIXTURE_2",
+                     "detour_fixture_data@FIXTURE_2"):
+            assert re.search(r"\bUND " + name + r"\b", symbols), symbols
+        relocations = run("readelf", "-Wr", output)
+        assert re.search(r"GLOB_DAT.*detour_fixture_call@FIXTURE_2", relocations)
+        assert re.search(r"GLOB_DAT.*detour_fixture_data@FIXTURE_2", relocations)
+
+        if not arm:
+            copy_source = work / "copy-using-driver.c"
+            copy_source.write_text(
+                "#include <stdio.h>\n"
+                "extern int target_rip(int), detour_fixture_data;\n"
+                "int effects; const int fixture_data = 19;\n"
+                "int main(void) {\n"
+                "    detour_fixture_data = 11;\n"
+                "    int result = target_rip(4);\n"
+                '    printf("%d %d %d\\n", result, effects, detour_fixture_data);\n'
+                "}\n"
+            )
+            copied = work / f"copy-{kind}"
+            run(*cc, "-O2", *mode, copy_source, asm, provider, "-Wl,-rpath,$ORIGIN", "-o", copied)
+            relocations = run("readelf", "-Wr", copied)
+            assert re.search(r"R_X86_64_COPY.*detour_fixture_data@FIXTURE_2", relocations)
+            assert run(copied).split() == ["23", "1", "11"]
+            output = copied.with_suffix(".patched")
+            run(*patch(cli, copied, target_va(copied), hook, output), "--link-library", provider)
+            inspect(copied, output)
+            assert run(output).split() == ["61", "1", "12"]
+
+    print("Native PIE and ET_EXEC shared-library imports, versions, and rejection checks passed")
 
 
 def native(cli, work):
@@ -274,6 +363,8 @@ def native(cli, work):
         process = subprocess.run(patch(cli, original, target, hooks[0], alias),
                                  text=True, capture_output=True)
         assert process.returncode == 1 and alias.samefile(original)
+
+    verify_library_imports(cli, work, cc, flags, asm, arm)
 
     print(f"{architecture} static inspection passed for {inspected} patched ELFs")
     print(f"{architecture} execution passed for {executed} patched invocations "

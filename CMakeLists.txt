@@ -9,7 +9,7 @@ if(NOT EXISTS "${GUM_ROOT}/frida-gum.h" OR NOT EXISTS "${GUM_ROOT}/libfrida-gum.
 endif()
 
 find_package(Threads REQUIRED)
-add_executable(static-detour src/main.cpp src/elf.cpp src/hook.cpp src/instructions.cpp src/unwind.cpp)
+add_executable(static-detour src/main.cpp src/elf.cpp src/dynamic.cpp src/hook.cpp src/instructions.cpp src/unwind.cpp)
 target_compile_features(static-detour PRIVATE cxx_std_20)
 target_include_directories(static-detour SYSTEM PRIVATE "${GUM_ROOT}" "${LIEF_ROOT}/include")
 target_compile_options(static-detour PRIVATE -Wall -Wextra -Wconversion -Wshadow)

@@ -29,4 +29,4 @@ cmake --build build
 build/static-detour --help
 ```
 
-The SDKs link statically into the patch generator. The patched ELF retains the input's dynamic dependencies.
+The SDKs link statically into the patch generator. The patched ELF retains the input's dynamic dependencies and can add dependencies requested through `--link-library`.

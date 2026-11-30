@@ -66,7 +66,7 @@ Bytes read_file(const std::filesystem::path& path) {
     return bytes;
 }
 
-static std::string string_at(View strings, std::size_t offset) {
+std::string string_at(View strings, std::size_t offset) {
     if (offset >= strings.size())
         fail("invalid ELF string offset");
     const auto* start = reinterpret_cast<const char*>(strings.data() + offset);
@@ -76,15 +76,19 @@ static std::string string_at(View strings, std::size_t offset) {
     return {start, end};
 }
 
-Elf::Elf(const Bytes& content, bool object) : bytes(content), header(read<Elf64_Ehdr>(bytes, 0)) {
+Elf::Elf(const Bytes& content, ElfKind kind) : bytes(content), header(read<Elf64_Ehdr>(bytes, 0)) {
+    const bool object = kind == ElfKind::object;
     if (std::memcmp(header.e_ident, ELFMAG, SELFMAG) != 0 ||
         header.e_ident[EI_CLASS] != ELFCLASS64 || header.e_ident[EI_DATA] != ELFDATA2LSB ||
         header.e_ident[EI_VERSION] != EV_CURRENT || header.e_version != EV_CURRENT ||
         header.e_ehsize != sizeof(Elf64_Ehdr) ||
         (header.e_machine != EM_X86_64 && header.e_machine != EM_AARCH64))
         fail("expected a little-endian Linux x86-64 or AArch64 ELF64");
-    if (object ? header.e_type != ET_REL : (header.e_type != ET_EXEC && header.e_type != ET_DYN))
-        fail(object ? "expected an ET_REL hook object" : "expected an ET_EXEC or PIE input");
+    if ((object && header.e_type != ET_REL) ||
+        (kind == ElfKind::library && header.e_type != ET_DYN) ||
+        (kind == ElfKind::executable && header.e_type != ET_EXEC && header.e_type != ET_DYN))
+        fail(object ? "expected an ET_REL hook object" : kind == ElfKind::library ?
+             "expected an ET_DYN shared library" : "expected an ET_EXEC or PIE input");
     if (header.e_shnum == 0 || header.e_shstrndx == SHN_UNDEF ||
         header.e_shstrndx >= header.e_shnum || header.e_shentsize != sizeof(Elf64_Shdr))
         fail("missing or unsupported ELF section table");
@@ -151,7 +155,7 @@ Elf::Elf(const Bytes& content, bool object) : bytes(content), header(read<Elf64_
     }
     if (i != loads.size())
         fail("LIEF omitted a PT_LOAD mapping");
-    if (!object) {
+    if (kind == ElfKind::executable) {
         mapping(header.e_entry, 1, PF_X);
         if (pie() && std::ranges::none_of(programs, [](const auto& p) { return p.p_type == PT_INTERP; })) {
             bool marked_pie = false;
@@ -342,8 +346,6 @@ void verify_loads(const Elf& original, const Elf& patched, const Placement& plac
             !std::ranges::equal(patched.at(placement.rw_va, rw.size()), rw))
             fail("output RW segment verification failed");
     }
-    if (patched.dependencies() != original.dependencies())
-        fail("output dynamic dependencies changed");
 }
 
 } // namespace detour

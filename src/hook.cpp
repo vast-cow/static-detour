@@ -126,9 +126,91 @@ void arm_relocation(Mutable bytes, std::uint64_t offset, std::uint32_t type,
     write(bytes, offset, patched);
 }
 
+struct ImportSlot {
+    std::uint64_t stub_offset;
+    std::uint64_t got_offset;
+    bool got_bound = false;
+    bool stub_written = false;
+};
+
+void write_import_stub(bool arm, Mutable rx, std::uint64_t offset,
+                       std::uint64_t stub, std::uint64_t got) {
+    if (arm) {
+        // adrp x16, GOT page; ldr x16, [x16, GOT low12]; br x16
+        write(rx, offset, arm_adr(0x90000010, Wide{got >> 12} - (stub >> 12)));
+        write(rx, offset + 4, 0xf9400210U | (static_cast<std::uint32_t>(got & 4095) / 8 << 10));
+        write(rx, offset + 8, 0xd61f0200U);
+    } else {
+        // jmp *disp32(%rip)
+        write(rx, offset, std::uint16_t{0x25ff});
+        store_integer(rx, offset + 2, 32, Wide{got} - (Wide{stub} + 6), true);
+    }
+}
+
+void external_relocation(Image& image, DynamicImports& dynamic, bool arm, const Import& import,
+                         ImportSlot& storage, Slot slot, Mutable destination, const Elf64_Rela& rel) {
+    const auto type = ELF64_R_TYPE(rel.r_info);
+    const auto place = add(add(slot.writable ? image.placement.rw_va : image.placement.rx_va,
+                               slot.offset), rel.r_offset);
+    if (type == static_cast<unsigned>(arm ? R_AARCH64_ABS64 : R_X86_64_64)) {
+        if (!slot.writable || place % alignof(Elf64_Addr))
+            fail("external address relocation requires an aligned writable field");
+        slice(destination, rel.r_offset, sizeof(Elf64_Addr));
+        dynamic.bind(import, place, false, rel.r_addend);
+        return;
+    }
+
+    const bool branch = arm ? (type == R_AARCH64_CALL26 || type == R_AARCH64_JUMP26) :
+                              type == R_X86_64_PLT32;
+    const bool got_reference = arm ? (type == R_AARCH64_ADR_GOT_PAGE || type == R_AARCH64_LD64_GOT_LO12_NC) :
+        (type == R_X86_64_GOTPCREL || type == R_X86_64_GOTPCRELX || type == R_X86_64_REX_GOTPCRELX);
+    const bool indirect_branch = !arm && got_reference && rel.r_offset >= 2 &&
+        rel.r_offset <= destination.size() && destination[rel.r_offset - 2] == 0xff &&
+        ((destination[rel.r_offset - 1] & 0xc7U) == 0x05U) &&
+        ((destination[rel.r_offset - 1] & 0x38U) == 0x10U ||
+         (destination[rel.r_offset - 1] & 0x38U) == 0x20U);
+    if ((branch || indirect_branch) && import.symbol.kind != ImportKind::function)
+        fail("external symbol ABI mismatch: branch to a data symbol");
+    if (!branch && !got_reference)
+        fail("unsupported external relocation; use a PIC call or GOT reference");
+    if (rel.r_addend != (arm ? 0 : -4))
+        fail("unsupported external branch or GOT relocation addend");
+
+    const auto got = add(image.placement.rw_va, storage.got_offset);
+    if (!storage.got_bound) {
+        dynamic.bind(import, got, true);
+        storage.got_bound = true;
+    }
+    auto value = got;
+    if (branch) {
+        value = add(image.placement.rx_va, storage.stub_offset);
+        if (!storage.stub_written) {
+            write_import_stub(arm, image.rx, storage.stub_offset, value, got);
+            storage.stub_written = true;
+        }
+    }
+    const auto delta = Wide{value} + rel.r_addend - place;
+    if (arm) {
+        auto encoding = static_cast<std::uint32_t>(type);
+        if (type == R_AARCH64_ADR_GOT_PAGE)
+            encoding = R_AARCH64_ADR_PREL_PG_HI21;
+        else if (type == R_AARCH64_LD64_GOT_LO12_NC)
+            encoding = R_AARCH64_LDST64_ABS_LO12_NC;
+        arm_relocation(destination, rel.r_offset, encoding, value, delta, place, true);
+    } else {
+        store_integer(destination, rel.r_offset, 32, delta, true);
+    }
+}
+
+bool external(const Symbol& symbol) {
+    return symbol.elf.st_shndx == SHN_UNDEF && symbol.name != "detour_original" &&
+           symbol.name != "_GLOBAL_OFFSET_TABLE_" && !symbol.name.empty();
+}
+
 } // namespace
 
-Image link_hook(const Elf& input, const Elf& object, const std::string& entry) {
+Image link_hook(const Elf& input, const Elf& object, const std::string& entry,
+                std::span<const Library> libraries) {
     if (input.header.e_machine != object.header.e_machine)
         fail("hook object architecture differs from input");
     if (entry == "detour_original")
@@ -166,8 +248,16 @@ Image link_hook(const Elf& input, const Elf& object, const std::string& entry) {
         slots[i] = Slot{writeable_section, 0};
     }
 
+    std::map<std::string, ImportSlot> imports;
+    if (!libraries.empty()) {
+        for (const auto& table : symbol_tables)
+            for (const auto& symbol : table)
+                if (external(symbol))
+                    imports.try_emplace(symbol.name, ImportSlot{});
+    }
+
     // Reserve the trampoline first so its address is independent of hook section sizes.
-    const auto initial = plan(input, 0, writable, max_alignment);
+    const auto initial = plan(input, 0, writable || !imports.empty(), max_alignment);
     const auto trampoline_offset = align(initial.table_size, 16);
     std::uint64_t rx_size = trampoline_offset + trampoline_reserve;
     std::uint64_t rw_size = 0;
@@ -179,10 +269,16 @@ Image link_hook(const Elf& input, const Elf& object, const std::string& entry) {
             cursor = add(slot->offset, section.sh_size);
         }
     }
+    for (auto& [name, storage] : imports) {
+        storage.stub_offset = align(rx_size, 4);
+        rx_size = add(storage.stub_offset, 12);
+        storage.got_offset = align(rw_size, alignof(Elf64_Addr));
+        rw_size = add(storage.got_offset, sizeof(Elf64_Addr));
+    }
     if (add(rx_size, rw_size) > 64 * 1024 * 1024)
         fail("hook image exceeds the 64 MiB size limit");
-    const auto placement = plan(input, rx_size, writable, max_alignment);
-    Image image{placement, add(placement.rx_va, trampoline_offset), 0, Bytes(rx_size), Bytes(rw_size)};
+    const auto placement = plan(input, rx_size, writable || !imports.empty(), max_alignment);
+    Image image{placement, add(placement.rx_va, trampoline_offset), 0, Bytes(rx_size), Bytes(rw_size), {}};
     const auto section_va = [&](const Slot& slot) {
         return add(slot.writable ? placement.rw_va : placement.rx_va, slot.offset);
     };
@@ -232,6 +328,7 @@ Image link_hook(const Elf& input, const Elf& object, const std::string& entry) {
     if (!found_entry)
         fail("missing hook function symbol " + entry);
 
+    std::optional<DynamicImports> dynamic;
     for (std::size_t i = 1; i < object.sections.size(); ++i) {
         const auto& section = object.sections[i];
         if (section.sh_type != SHT_REL && section.sh_type != SHT_RELA)
@@ -259,10 +356,19 @@ Image link_hook(const Elf& input, const Elf& object, const std::string& entry) {
                 fail("invalid hook relocation symbol index");
             const auto& [symbol, name] = table[index];
             try {
+                if (const auto found = imports.find(name);
+                    symbol.st_shndx == SHN_UNDEF && found != imports.end()) {
+                    const auto import = resolve_import(libraries, table[index]);
+                    if (!dynamic)
+                        dynamic.emplace(input);
+                    external_relocation(image, *dynamic, input.arm(), import, found->second, slot,
+                                        destination, rel);
+                    continue;
+                }
                 std::uint64_t value;
                 if (symbol.st_shndx == SHN_UNDEF) {
                     if (name != "detour_original")
-                        fail("unresolved external symbol");
+                        fail("unresolved external symbol (supply its provider with --link-library)");
                     value = image.trampoline;
                 } else if (symbol.st_shndx == SHN_ABS) {
                     if (input.pie())
@@ -290,13 +396,17 @@ Image link_hook(const Elf& input, const Elf& object, const std::string& entry) {
     }
     for (const auto& table : symbol_tables) {
         for (std::size_t i = 1; i < table.size(); ++i) {
-            const auto& [symbol, name] = table[i];
+            const auto& name = table[i].name;
             // GCC may emit the synthetic GOT marker without any relocation using it.
-            if (symbol.st_shndx == SHN_UNDEF && name != "detour_original" &&
-                name != "_GLOBAL_OFFSET_TABLE_")
-                fail("unresolved external symbol " + name);
+            if (external(table[i])) {
+                if (libraries.empty())
+                    fail("unresolved external symbol " + name + " (supply its provider with --link-library)");
+                resolve_import(libraries, table[i]);
+            }
         }
     }
+    if (dynamic)
+        image.dynamic = dynamic->finish(image.rw, placement);
     return image;
 }
 

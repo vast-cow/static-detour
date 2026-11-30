@@ -21,11 +21,13 @@ namespace fs = std::filesystem;
 
 constexpr auto usage = R"(Usage:
   static-detour --input FILE --target-va VA --hook-object FILE
-                --hook-symbol NAME --output FILE [--allow-unwind-overlap]
+                --hook-symbol NAME --output FILE [--link-library FILE]...
+                [--allow-unwind-overlap]
 
 VA is the link-time function entry address, in hexadecimal (0x...) or decimal.
-Use a self-contained PIC hook with the target ABI and signature. A C++ hook
-entry and its detour_original declaration must use extern "C".
+Use a PIC hook with the target ABI and signature. Supply each shared-library
+provider explicitly with --link-library, including providers already needed
+by the input. A C++ hook entry and detour_original must use extern "C".
 The target must have no alternate entries into the displaced instructions,
 including indirect jumps the tool cannot discover. The target and its
 callees must not depend on observing the original instruction or return
@@ -45,6 +47,7 @@ struct Options {
     std::string symbol;
     fs::path output;
     bool allow_unwind_overlap;
+    std::vector<fs::path> libraries;
 };
 
 Options arguments(int argc, char** argv) {
@@ -53,12 +56,17 @@ Options arguments(int argc, char** argv) {
         {"--hook-symbol", {}}, {"--output", {}}
     };
     bool allow_unwind_overlap = false;
+    std::vector<fs::path> libraries;
     for (int i = 1; i < argc;) {
         const std::string_view key = argv[i++];
         if (key == "--allow-unwind-overlap") {
             if (allow_unwind_overlap)
                 fail("invalid or repeated option " + std::string(key));
             allow_unwind_overlap = true;
+            continue;
+        }
+        if (key == "--link-library" && i != argc && !std::string_view(argv[i]).empty()) {
+            libraries.emplace_back(argv[i++]);
             continue;
         }
         auto option = options.find(key);
@@ -82,7 +90,7 @@ Options arguments(int argc, char** argv) {
         fail("invalid target virtual address");
     return {options.at("--input"), va, options.at("--hook-object"),
             std::string(options.at("--hook-symbol")), options.at("--output"),
-            allow_unwind_overlap};
+            allow_unwind_overlap, std::move(libraries)};
 }
 
 [[noreturn]] void syscall_error(const std::string& message) {
@@ -149,6 +157,9 @@ void check_output_path(const Options& options) {
     if (fs::equivalent(options.input, options.output, error) ||
         fs::equivalent(options.object, options.output, error))
         fail("output must be separate from the input ELF and hook object");
+    for (const auto& library : options.libraries)
+        if (fs::equivalent(library, options.output, error))
+            fail("output must be separate from each link library");
 }
 
 void patch_file(const Options& options) {
@@ -163,8 +174,19 @@ void patch_file(const Options& options) {
     const auto input_bytes = read_file(options.input);
     const auto object_bytes = read_file(options.object);
     const Elf input(input_bytes);
-    const Elf object(object_bytes, true);
-    auto image = link_hook(input, object, options.symbol);
+    const Elf object(object_bytes, ElfKind::object);
+    std::vector<Library> libraries;
+    std::vector<fs::path> loaded;
+    for (const auto& path : options.libraries) {
+        if (std::ranges::any_of(loaded, [&path](const auto& existing) {
+                std::error_code error;
+                return fs::equivalent(path, existing, error);
+            }))
+            continue;
+        libraries.emplace_back(input, path);
+        loaded.push_back(path);
+    }
+    auto image = link_hook(input, object, options.symbol, libraries);
     const auto detour = relocate(input, options.va, image.trampoline, image.hook,
                                  options.allow_unwind_overlap);
     auto output = input_bytes;
@@ -175,6 +197,7 @@ void patch_file(const Options& options) {
                       slice(Mutable(image.rx), image.trampoline - image.placement.rx_va,
                             detour.trampoline.size()).begin());
     append_loads(output, input, image.placement, image.rx, image.rw);
+    image.dynamic.apply(output, input);
 
     StagedFile staged(options.output);
     staged.save(output, input_stat.st_mode);
@@ -183,6 +206,10 @@ void patch_file(const Options& options) {
         fail("staged output differs from generated ELF");
     const Elf verified(reopened);
     verify_loads(input, verified, image.placement, image.rx, image.rw);
+    if (image.dynamic.segment)
+        image.dynamic.verify(verified);
+    else if (verified.dependencies() != input.dependencies())
+        fail("output dynamic dependencies changed");
     detour.verify(verified);
 
     check_output_path(options);

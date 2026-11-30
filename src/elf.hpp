@@ -29,6 +29,7 @@ bool contains(std::uint64_t start, std::uint64_t length, std::uint64_t address,
               std::uint64_t size = 1);
 View slice(View data, std::uint64_t offset, std::uint64_t size);
 Mutable slice(Mutable data, std::uint64_t offset, std::uint64_t size);
+std::string string_at(View strings, std::size_t offset);
 Bytes read_file(const std::filesystem::path& path);
 
 template<class T> T read(View data, std::uint64_t offset) {
@@ -48,9 +49,11 @@ struct Symbol {
     std::string name;
 };
 
+enum class ElfKind { executable, object, library };
+
 class Elf {
 public:
-    explicit Elf(const Bytes& content, bool object = false);
+    explicit Elf(const Bytes& content, ElfKind kind = ElfKind::executable);
     ~Elf();
 
     const Bytes& bytes;
