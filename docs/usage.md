@@ -1,0 +1,31 @@
+# Hook and target requirements
+
+Select the target's function entry using a link-time VA from a symbol table or disassembly. For example, `nm -n app` can show the address of an unstripped function.
+
+A hook uses the target's calling convention and full signature. This example shows a C++ hook for an `int(int)` target.
+
+```cpp
+extern "C" int detour_original(int);
+
+extern "C" int my_hook(int value) {
+    return detour_original(value + 3) + 100;
+}
+```
+
+```sh
+c++ -O2 -fPIC -fno-exceptions -c hook.cpp -o hook.o
+```
+
+In C, use the same declarations with normal C linkage. The hook object uses the input architecture and may define helpers, constants, and writable static data. The reserved external symbol `detour_original` refers to the trampoline. The object must be self-contained. Use local or hidden symbols for internal definitions to avoid relocations that require a GOT or dynamic symbol resolution. TLS, runtime initialization, exception propagation, and runtime library calls are unsupported. Ordinary hook unwind tables are omitted, so unwinding through a hook or trampoline is unsupported.
+
+The entry must be in a file-backed executable section. The entry and its displaced instructions must be free of unwind coverage. If you control the target build, a dedicated assembly function without CFI or a translation unit built with `-fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables` can supply such a target. A function must have no alternate entry points into the displaced instructions, including indirect entries the tool cannot discover. Displaced code and its callees must be independent of the original instruction and return-address values.
+
+## Layout and relocation
+
+The generator places a replacement program header table, trampoline, and hook code in a new RX load, with a separate RW load for writable hook sections. Hook constants share the RX load. Existing load mappings retain their file offsets, virtual addresses, and permissions. The Linux kernel must support resolving `AT_PHDR` from the load containing the relocated table, as in upstream Linux 6.1. Layouts can be rejected if appending at the required alignment puts a direct branch or PC-relative data reference out of range. [Linux ELF loader](https://github.com/torvalds/linux/blob/v6.1/fs/binfmt_elf.c)
+
+LIEF reads and cross-checks the ELF header and load mappings. For each displaced instruction, the pinned Gum relocator decodes bytes in a real buffer and the generator separately decodes at the original ELF VA with Gum's Capstone. The generator checks Gum's output for instructions it can copy unchanged. PC-relative instructions receive checked encodings at the destination VA because Gum's runtime rewrites may use scratch registers or embed absolute addresses. Direct branches stay PC-relative. The generator re-decodes individual instructions and checks their targets before and after writing. [LIEF ELF API](https://lief.re/doc/latest/formats/elf/index.html), [pinned Gum x86 relocator](https://github.com/frida/frida-gum/blob/5eec9b2e92189c9c5673346fa32aa3175a773b6e/gum/arch-x86/gumx86relocator.c), [pinned Gum AArch64 relocator](https://github.com/frida/frida-gum/blob/5eec9b2e92189c9c5673346fa32aa3175a773b6e/gum/arch-arm64/gumarm64relocator.c)
+
+Supported hook relocations include x86-64 PC32, PLT32, PC64 and same-size 64-bit GOT load relaxation, plus fixed absolute 64, 32 and 32S fields for ET_EXEC. AArch64 supports PREL16/32/64, ADR and ADRP, ADD and load/store low-12 fields, literal loads and direct branch fields, plus ABS16/32/64 for ET_EXEC. Absolute address relocations in a PIE are rejected. AArch64 implicit PAC landing instructions at entry are rejected. Existing ENDBR64 and explicit BTI landing instructions are preserved.
+
+Use a separate output path. The generator writes and reopens a temporary sibling file and publishes it by rename after verification.
