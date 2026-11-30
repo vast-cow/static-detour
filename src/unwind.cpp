@@ -1,6 +1,7 @@
 #include "unwind.hpp"
 
 #include <algorithm>
+#include <iostream>
 #include <optional>
 #include <unordered_map>
 
@@ -104,7 +105,8 @@ std::uint8_t cie_encoding(Cursor record) {
     return encoding;
 }
 
-void check_eh_frame(View bytes, std::uint64_t va, std::uint64_t start, std::uint64_t end) {
+void check_eh_frame(View bytes, std::uint64_t va, std::uint64_t start, std::uint64_t end,
+                    bool allow_unwind_overlap) {
     std::unordered_map<std::size_t, std::uint8_t> cies;
     Cursor stream{bytes, va};
     while (stream.pos < bytes.size()) {
@@ -133,14 +135,23 @@ void check_eh_frame(View bytes, std::uint64_t va, std::uint64_t start, std::uint
         const auto size = record.encoded(encoding & 15);
         if (begin < 0 || size < 0 || begin + size > UINT64_MAX)
             fail("invalid unwind FDE range");
-        if (size && begin < end && begin + size > start)
-            fail("unwind FDE overlaps the detour entry at " + hex(start));
+        if (size && begin < end && begin + size > start) {
+            if (!allow_unwind_overlap)
+                fail("unwind FDE overlaps the detour entry at " + hex(start));
+            std::cerr << "static-detour: warning: unwind FDE ["
+                      << hex(static_cast<std::uint64_t>(begin)) << ", "
+                      << hex(static_cast<std::uint64_t>(begin + size))
+                      << ") overlaps the detour entry inspection range [" << hex(start) << ", "
+                      << hex(end)
+                      << "). Stack unwinding through hooks or trampolines is unsupported.\n";
+        }
     }
 }
 
 } // namespace
 
-void check_unwind(const Elf& input, std::uint64_t start, std::uint64_t end) {
+void check_unwind(const Elf& input, std::uint64_t start, std::uint64_t end,
+                  bool allow_unwind_overlap) {
     std::optional<std::uint64_t> eh_frame;
     std::optional<std::uint64_t> indexed_frame;
     for (std::size_t i = 1; i < input.sections.size(); ++i) {
@@ -152,7 +163,7 @@ void check_unwind(const Elf& input, std::uint64_t start, std::uint64_t end) {
             const auto data = input.at(section.sh_addr, section.sh_size, PF_R);
             if (data.data() != input.content(i).data())
                 fail("unwind section has an inconsistent file mapping");
-            check_eh_frame(data, section.sh_addr, start, end);
+            check_eh_frame(data, section.sh_addr, start, end, allow_unwind_overlap);
             if (eh_frame)
                 fail("duplicate .eh_frame sections");
             eh_frame = section.sh_addr;

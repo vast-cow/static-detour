@@ -67,4 +67,10 @@ function target_unwind
     .cfi_endproc
 finish target_unwind
 
+function target_unwind_tail
+    .cfi_startproc
+    ret
+    .cfi_endproc
+finish target_unwind_tail
+
 .section .note.GNU-stack,"",@progbits

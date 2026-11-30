@@ -16,9 +16,18 @@ extern "C" int my_hook(int value) {
 c++ -O2 -fPIC -fno-exceptions -c hook.cpp -o hook.o
 ```
 
-In C, use the same declarations with normal C linkage. The hook object uses the input architecture and may define helpers, constants, and writable static data. The reserved external symbol `detour_original` refers to the trampoline. The object must be self-contained. Use local or hidden symbols for internal definitions to avoid relocations that require a GOT or dynamic symbol resolution. TLS, runtime initialization, exception propagation, and runtime library calls are unsupported. Ordinary hook unwind tables are omitted, so unwinding through a hook or trampoline is unsupported.
+In C, use the same declarations with normal C linkage. The hook object uses the input architecture and may define helpers, constants, and writable static data. The reserved external symbol `detour_original` refers to the trampoline. The object must be self-contained. Use local or hidden symbols for internal definitions to avoid relocations that require a GOT or dynamic symbol resolution. TLS, runtime initialization, exception propagation, and runtime library calls are unsupported. The tool omits ordinary hook unwind tables.
 
-The entry must be in a file-backed executable section. The entry and its displaced instructions must be free of unwind coverage. If you control the target build, a dedicated assembly function without CFI or a translation unit built with `-fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables` can supply such a target. A function must have no alternate entry points into the displaced instructions, including indirect entries the tool cannot discover. Displaced code and its callees must be independent of the original instruction and return-address values.
+The entry must be in a file-backed executable section. By default, the tool rejects any unwind FDE that covers the entry or its displaced instructions. If you control the target build, a dedicated assembly function without CFI or a translation unit built with `-fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables` can supply an entry without unwind coverage. A function must have no alternate entry points into the displaced instructions, including indirect entries the tool cannot discover. Displaced code and its callees must be independent of the original instruction and return-address values.
+
+Specify `--allow-unwind-overlap` once, without a value, anywhere in the option list to continue when a valid `.eh_frame` FDE overlaps the entry inspection range.
+
+```sh
+static-detour --input app --target-va 0x1234 --allow-unwind-overlap \
+              --hook-object hook.o --hook-symbol my_hook --output app.patched
+```
+
+Each overlap warning shows the FDE and entry inspection address ranges. The tool still validates the remaining unwind records and the ELF. It uses existing FDEs as-is and generates no unwind information for relocated instructions. Stack unwinding through hooks or trampolines is unsupported.
 
 ## Layout and relocation
 

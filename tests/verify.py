@@ -50,6 +50,48 @@ def reject(command, reason, output):
     assert process.returncode == 1 and re.search(reason, process.stderr), process.stderr
     assert output.read_bytes() == marker
     assert original.read_bytes() == old
+    return process.stderr
+
+
+def verify_unwind_overlap(cli, original, symbols, hook, output, arm):
+    flag = "--allow-unwind-overlap"
+    entry = symbols["target_unwind"]
+    command = patch(cli, original, entry, hook, output)
+    stderr = reject(command, "unwind FDE overlaps", output)
+    assert "warning:" not in stderr, stderr
+    reject([*command, flag, flag], "invalid or repeated option " + flag, output)
+    reject([*command, flag, "true"], "invalid or repeated option true", output)
+
+    frames = re.findall(r"^([\da-f]+)\s+[\da-f]+\s+[\da-f]+ FDE .*pc=([\da-f]+)\.\.([\da-f]+)",
+                        run("readelf", "-wf", original), re.M)
+    fdes = {int(start, 16): (int(offset, 16), int(end, 16)) for offset, start, end in frames}
+    fde_offset, fde_end = fdes[entry]
+    inspection_end = entry + (4 if arm else 5)
+    warning = (f"warning: unwind FDE [{entry:#x}, {fde_end:#x}) overlaps the detour entry "
+               f"inspection range [{entry:#x}, {inspection_end:#x})")
+    process = subprocess.run([cli, flag, *command[1:]], text=True, capture_output=True)
+    assert process.returncode == 0 and warning in process.stderr, process.stderr
+    assert "Stack unwinding through hooks or trampolines is unsupported." in process.stderr
+    inspect(original, output)
+    assert run("readelf", "-x", ".eh_frame", original) == run("readelf", "-x", ".eh_frame", output)
+
+    command = patch(cli, original, symbols["target_rip"], hook, output)
+    process = subprocess.run([*command[:3], flag, *command[3:]], text=True, capture_output=True)
+    assert process.returncode == 0 and "warning:" not in process.stderr, process.stderr
+
+    tail_offset, _ = fdes[symbols["target_unwind_tail"]]
+    assert tail_offset > fde_offset
+    frame = re.search(r"\.eh_frame\s+PROGBITS\s+[\da-f]+\s+([\da-f]+)",
+                      run("readelf", "-WS", original))
+    data = bytearray(original.read_bytes())
+    # Corrupt the later FDE's 32-bit CIE reference without changing the ELF layout.
+    struct.pack_into("<I", data, int(frame[1], 16) + tail_offset + 4, 0xffffffff)
+    corrupt = original.with_name(f"{original.name}-broken-fde")
+    corrupt.write_bytes(data)
+    corrupt.chmod(0o700)
+    error = "invalid unwind FDE CIE reference"
+    stderr = reject([*patch(cli, corrupt, entry, hook, output), flag], error, output)
+    assert warning in stderr and stderr.index(warning) < stderr.index(error), stderr
 
 
 def stretch_last_load(original, output, displacement):
@@ -156,7 +198,7 @@ def native(cli, work):
         ] + ([("ABSOLUTE", r"R_\w+.*detour_original.*absolute")] if pie else []):
             reject(patch(cli, original, target, invalid[case], output), reason, output)
         reject(patch(cli, original, target, exception, output), "exception", output)
-        reject(patch(cli, original, symbols["target_unwind"], hooks[0], output), "unwind FDE", output)
+        verify_unwind_overlap(cli, original, symbols, hooks[0], output, arm)
         if not arm:
             reject(patch(cli, original, target, got_addend, output),
                    r"R_X86_64_REX_GOTPCRELX.*detour_original.*addend cannot be relaxed", output)

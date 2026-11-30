@@ -504,7 +504,7 @@ std::uint32_t arm_imm(std::uint32_t word, Wide displacement, unsigned bits, unsi
 }
 
 Detour relocate(const Elf& input, std::uint64_t entry, std::uint64_t trampoline,
-                std::uint64_t hook) {
+                std::uint64_t hook, bool allow_unwind_overlap) {
     const bool arm = input.arm();
     if (arm && entry % 4)
         fail("AArch64 target VA is not instruction-aligned");
@@ -589,7 +589,7 @@ Detour relocate(const Elf& input, std::uint64_t entry, std::uint64_t trampoline,
         cursor = add(cursor, output_size(instruction));
     }
     check_incoming(input, decoder, symbols, result, relocated);
-    check_unwind(input, entry, result.resume);
+    check_unwind(input, entry, result.resume, allow_unwind_overlap);
     input.check_runtime_relocations(result.patch, result.resume);
     for (const auto& instruction : instructions) {
         auto reference = instruction.reference;

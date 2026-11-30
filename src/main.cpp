@@ -21,7 +21,7 @@ namespace fs = std::filesystem;
 
 constexpr auto usage = R"(Usage:
   static-detour --input FILE --target-va VA --hook-object FILE
-                --hook-symbol NAME --output FILE
+                --hook-symbol NAME --output FILE [--allow-unwind-overlap]
 
 VA is the link-time function entry address, in hexadecimal (0x...) or decimal.
 Use a self-contained PIC hook with the target ABI and signature. A C++ hook
@@ -29,8 +29,13 @@ entry and its detour_original declaration must use extern "C".
 The target must have no alternate entries into the displaced instructions,
 including indirect jumps the tool cannot discover. The target and its
 callees must not depend on observing the original instruction or return
-address of the displaced instructions. Unwinding through the hook or
-trampoline is unsupported.
+address of the displaced instructions.
+
+By default, overlapping unwind FDEs are an error. Specify the value-free
+--allow-unwind-overlap flag once, anywhere in the option list, to warn and
+continue. Existing FDEs are used as-is and no unwind information is generated
+for relocated instructions. Stack unwinding through hooks or trampolines is
+unsupported.
 )";
 
 struct Options {
@@ -39,6 +44,7 @@ struct Options {
     fs::path object;
     std::string symbol;
     fs::path output;
+    bool allow_unwind_overlap;
 };
 
 Options arguments(int argc, char** argv) {
@@ -46,12 +52,20 @@ Options arguments(int argc, char** argv) {
         {"--input", {}}, {"--target-va", {}}, {"--hook-object", {}},
         {"--hook-symbol", {}}, {"--output", {}}
     };
-    for (int i = 1; i < argc; i += 2) {
-        auto option = options.find(argv[i]);
-        if (option == options.end() || i + 1 == argc || !option->second.empty() ||
-            std::string_view(argv[i + 1]).empty())
-            fail("invalid or repeated option " + std::string(argv[i]));
-        option->second = argv[i + 1];
+    bool allow_unwind_overlap = false;
+    for (int i = 1; i < argc;) {
+        const std::string_view key = argv[i++];
+        if (key == "--allow-unwind-overlap") {
+            if (allow_unwind_overlap)
+                fail("invalid or repeated option " + std::string(key));
+            allow_unwind_overlap = true;
+            continue;
+        }
+        auto option = options.find(key);
+        if (option == options.end() || i == argc || !option->second.empty() ||
+            std::string_view(argv[i]).empty())
+            fail("invalid or repeated option " + std::string(key));
+        option->second = argv[i++];
     }
     for (const auto& [key, value] : options) {
         if (value.empty())
@@ -67,7 +81,8 @@ Options arguments(int argc, char** argv) {
     if (ec != std::errc{} || end != address.data() + address.size())
         fail("invalid target virtual address");
     return {options.at("--input"), va, options.at("--hook-object"),
-            std::string(options.at("--hook-symbol")), options.at("--output")};
+            std::string(options.at("--hook-symbol")), options.at("--output"),
+            allow_unwind_overlap};
 }
 
 [[noreturn]] void syscall_error(const std::string& message) {
@@ -150,7 +165,8 @@ void patch_file(const Options& options) {
     const Elf input(input_bytes);
     const Elf object(object_bytes, true);
     auto image = link_hook(input, object, options.symbol);
-    const auto detour = relocate(input, options.va, image.trampoline, image.hook);
+    const auto detour = relocate(input, options.va, image.trampoline, image.hook,
+                                 options.allow_unwind_overlap);
     auto output = input_bytes;
     const auto patch_bytes = input.at(detour.patch, detour.replacement.size(), PF_X);
     const auto file_offset = static_cast<std::size_t>(patch_bytes.data() - input_bytes.data());

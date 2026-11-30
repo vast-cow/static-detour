@@ -35,6 +35,6 @@ struct Detour {
 };
 
 Detour relocate(const Elf& input, std::uint64_t entry, std::uint64_t trampoline,
-                std::uint64_t hook);
+                std::uint64_t hook, bool allow_unwind_overlap);
 
 } // namespace detour
